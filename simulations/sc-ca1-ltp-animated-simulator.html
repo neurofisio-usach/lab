@@ -301,7 +301,7 @@
         </div>
         <div class="scope-caption">
           <div class="trace-legend">
-            <span><i class="dot" style="background:var(--gray-trace)"></i>baseline</span>
+            <span><i class="dot" style="background:var(--gray-trace)"></i>baseline average</span>
             <span><i class="dot" style="background:var(--green)"></i>current</span>
             <span><i class="dot" style="background:var(--amber)"></i>stimulus</span>
           </div>
@@ -395,7 +395,11 @@
     stimLocalElapsed: 0,
     stimRAF: null,
     stimStartTs: null,
-    showTable: false
+    showTable: false,
+    // baseline sweeps (each stores its own noise so it is drawn once and never re-rolled)
+    baselineSweeps: [],         // {pct, noise: Float32Array}
+    baselineAvg: null,          // {pct, noise} — computed ONCE when the baseline ends
+    currentSweep: null          // sweep shown in green during the baseline
   };
 
   const BASELINE_ABS = { fepsp: 0.32, epsc: 92 }; // mV/ms ; pA (magnitude)
@@ -729,6 +733,42 @@
     ctx.stroke();
   }
 
+  // ---------- baseline sweeps and their fixed average ----------
+  // Each baseline sweep gets its own noise vector (unit amplitude, scaled by
+  // the readout's noise level at draw time, so switching fEPSP/EPSC still works).
+  function recordBaselineSweep(pct){
+    const nz = new Float32Array(TRACE_N+1);
+    for(let i=0;i<=TRACE_N;i++) nz[i] = (Math.random()-0.5)*2;
+    const sw = { pct, noise: nz };
+    state.baselineSweeps.push(sw);
+    state.currentSweep = sw;
+  }
+  // Called once, when the baseline ends: mean amplitude and point-by-point
+  // mean of the noise (so the average is visibly cleaner, ~1/sqrt(n)).
+  function computeBaselineAverage(){
+    const n = state.baselineSweeps.length;
+    if(!n){ state.baselineAvg = null; return; }
+    const avg = new Float32Array(TRACE_N+1);
+    let pct = 0;
+    state.baselineSweeps.forEach(sw=>{
+      pct += sw.pct;
+      for(let i=0;i<=TRACE_N;i++) avg[i] += sw.noise[i];
+    });
+    for(let i=0;i<=TRACE_N;i++) avg[i] /= n;
+    state.baselineAvg = { pct: pct/n, noise: avg, n };
+  }
+  function drawStoredTrace(ctx, xToPx, h, baseY, scale, color, lw, shapeFn, ampFrac, noiseArr, noisePx){
+    const ampPx = h * ampFrac * scale;
+    ctx.strokeStyle = color; ctx.lineWidth = lw;
+    ctx.beginPath();
+    for(let i=0; i<=TRACE_N; i++){
+      const u = i/TRACE_N;
+      const y = baseY + shapeFn(u)*ampPx + noiseArr[i]*noisePx;
+      if(i===0) ctx.moveTo(xToPx(u),y); else ctx.lineTo(xToPx(u),y);
+    }
+    ctx.stroke();
+  }
+
   // Readout-specific sweep length (matches the grid: 12 columns)
   function sweepMs(){ return state.readout === 'fepsp' ? 24 : 60; }
   const STIM_U = 0.26; // fraction of the sweep where the stimulus artifact sits, just before the response onset
@@ -816,22 +856,31 @@
     // unexplained trace sitting on top of the real (tiny/slow) signal. So we
     // simply don't draw the gray reference while CNQX is active; only the
     // live "current" trace is shown.
-    const showBaselineRef = !state.cnqx;
+    // The gray trace is the average of the baseline sweeps, computed once when
+    // the baseline ends; it is not shown before that.
+    const showBaselineRef = !state.cnqx && !!state.baselineAvg;
+    const refScale = state.baselineAvg ? state.baselineAvg.pct/100 : 1;
+    const inBaseline = (state.phase === 'baseline' || state.phase === 'ready') && state.currentSweep;
 
     // Auto-range the vertical gain so whichever trace is larger always fits
     // the canvas — like an oscilloscope's auto volts/div — rather than
     // letting a big peak run off the bottom of the screen.
     const availableDownPx = (h-padB) - baseY;
     const neededPx = Math.max(
-      showBaselineRef ? baselineShapeMax * ampFrac * h * 1.0 : 0,
+      showBaselineRef ? baselineShapeMax * ampFrac * h * refScale : 0,
       currentShapeMax * ampFrac * h * Math.max(scale, 0.001)
     );
     const gain = neededPx > availableDownPx*0.94 ? (availableDownPx*0.94)/neededPx : 1;
 
     if(showBaselineRef){
-      drawSampledTrace(ctx, xToPx, w, h, baseY, 1.0*gain, '#6b7078', 1.1, baselineShapeFn, ampFrac, noisePx, 0);
+      drawStoredTrace(ctx, xToPx, h, baseY, refScale*gain, '#6b7078', 1.1, baselineShapeFn, ampFrac, state.baselineAvg.noise, noisePx);
     }
-    drawSampledTrace(ctx, xToPx, w, h, baseY, scale*gain, '#52e07a', 1.7, currentShapeFn, ampFrac, noisePx, 500);
+    if(inBaseline && !isolatingNmda){
+      // draw the exact sweep that enters the baseline average
+      drawStoredTrace(ctx, xToPx, h, baseY, displayPct(state.currentSweep.pct)/100*gain, '#52e07a', 1.7, currentShapeFn, ampFrac, state.currentSweep.noise, noisePx);
+    } else {
+      drawSampledTrace(ctx, xToPx, w, h, baseY, scale*gain, '#52e07a', 1.7, currentShapeFn, ampFrac, noisePx, 500);
+    }
 
     drawStimMarker(ctx, xToPx(STIM_U), padTop, h-padB);
     drawTimeAxis(ctx, w, h, padL, padR, padB, sms, 6);
@@ -1120,6 +1169,7 @@
     if(state.stimRAF){ cancelAnimationFrame(state.stimRAF); state.stimRAF = null; }
     state.phase = 'idle';
     state.points = [];
+    state.baselineSweeps = []; state.baselineAvg = null; state.currentSweep = null;
     state.inductionT = null;
     state.lastCaSignal = null;
     state.lastMgUnblock = null;
@@ -1179,6 +1229,7 @@
     if(state.stimRAF){ cancelAnimationFrame(state.stimRAF); state.stimRAF = null; }
     state.phase = 'baseline';
     state.points = [];
+    state.baselineSweeps = []; state.baselineAvg = null; state.currentSweep = null;
     state.inductionT = null;
     state.inductionDur = 0;
     state.outcome = 'none';
@@ -1190,13 +1241,16 @@
     el.btnRun.disabled = true;
     el.statProtocol.textContent = 'none yet';
     synapseReset();
-    setMsg('Collecting baseline test-pulse responses (0.05 Hz, stratum radiatum)…');
+    setMsg('Collecting baseline test-pulse responses (1 per minute, stratum radiatum)…');
 
-    const baselineTimes = [-10,-8,-6,-4,-2,0];
+    // 10-min baseline, one test pulse per minute (t = −10 … −1 min)
+    const baselineTimes = [];
+    for(let t=-10; t<=-1; t++) baselineTimes.push(t);
     let i = 0;
     state.animTimer = setInterval(()=>{
       if(i >= baselineTimes.length){
         clearInterval(state.animTimer); state.animTimer = null;
+        computeBaselineAverage();   // the gray reference trace is fixed from here on
         state.phase = 'ready';
         render();
         state.animTimer = setTimeout(()=>{ state.animTimer = null; runInduction(); }, 400);
@@ -1205,10 +1259,11 @@
       const t = baselineTimes[i];
       const pct = 100 + noise(4, i);
       state.points.push({t, pct, factor: cnqxFactor()});
+      recordBaselineSweep(pct);
       synapseTestPulse(t);
       i++;
       render();
-    }, 260);
+    }, 140);
   }
 
   function computeInduction(){
@@ -1334,11 +1389,11 @@
     state.phase = 'monitoring';
 
     // monitoring time points (minutes post-induction)
-    // Same sampling interval as the baseline phase (2 min), so the two halves
+    // Same sampling interval as the baseline phase (1 min), so the two halves
     // of the recording read as one continuous, evenly-sampled experiment.
     const postTimes = [];
     const t0 = state.inductionDur;           // 0 for LTP protocols, 15 for LFS
-    for(let t=t0+2; t<=t0+60; t+=2) postTimes.push(t);
+    for(let t=t0+1; t<=t0+60; t++) postTimes.push(t);
     let i = 0;
 
     state.animTimer = setInterval(()=>{
@@ -1369,7 +1424,7 @@
       synapseTestPulse(t);
       i++;
       render();
-    }, 240);
+    }, 120);
   }
 
   // =====================================================================
@@ -1879,7 +1934,7 @@
     // --- HUD ---
     let phaseTxt, phaseCol = '#9aa0a6';
     if(state.phase === 'idle'){ phaseTxt = 'at rest — press ' + (state.mode==='ltd'?'Run LTD':'Run LTP'); }
-    else if(state.phase === 'baseline' || state.phase === 'ready'){ phaseTxt = 'BASELINE · 1 test pulse / 2 min'; phaseCol = '#9aa0a6'; }
+    else if(state.phase === 'baseline' || state.phase === 'ready'){ phaseTxt = 'BASELINE · 1 test pulse / min'; phaseCol = '#9aa0a6'; }
     else if(state.phase === 'stimulating'){
       phaseCol = state.protocol === 'lfs' ? '#5ec3e0' : '#e0605a';
       phaseTxt = state.protocol === 'lfs'
