@@ -217,6 +217,15 @@
     <!-- CONTROLS -->
     <div>
       <div class="panel">
+        <h2>Run</h2>
+        <button class="btn primary" id="btnRun">Run LTP</button>
+        <button class="btn" id="btnReset">Reset experiment</button>
+        <div class="field" style="margin-top:10px; margin-bottom:0;">
+          <div class="help" id="runHelp"></div>
+        </div>
+      </div>
+
+      <div class="panel">
         <h2>Readout</h2>
         <div class="readout-toggle">
           <button id="btnReadoutFEPSP" class="sel">fEPSP slope</button>
@@ -254,14 +263,6 @@
         </label>
       </div>
 
-      <div class="panel">
-        <h2>Run</h2>
-        <button class="btn primary" id="btnRun">Run LTP</button>
-        <button class="btn" id="btnReset">Reset experiment</button>
-        <div class="field" style="margin-top:10px; margin-bottom:0;">
-          <div class="help" id="runHelp"></div>
-        </div>
-      </div>
     </div>
 
     <!-- MAIN DISPLAY -->
@@ -547,21 +548,16 @@
     return 500;
   }
 
-  // Auto-fit the Y range to whatever is actually plotted (always including the
-  // 100% reference) so peaks are never clipped, however large LTP gets.
+  // Y axis always starts at 0%, so the plotted change is proportional to the
+  // change in the sample trace (a 0.75x response looks 0.75x tall in both
+  // panels). The top auto-fits so peaks are never clipped, however large LTP gets.
   function computeYRange(){
-    let minV = 100, maxV = 100;
-    state.points.forEach(p=>{
-      const d = shownPctOf(p);
-      minV = Math.min(minV, d);
-      maxV = Math.max(maxV, d);
-    });
-    const span0 = Math.max(maxV - minV, 20);
-    const step = niceStep(span0 * 1.25);
-    let yMin = Math.floor((minV - span0*0.15) / step) * step;
-    let yMax = Math.ceil((maxV + span0*0.15) / step) * step;
-    yMin = Math.max(yMin, 0);
-    if(yMax - yMin < step*3) yMax = yMin + step*3;
+    let maxV = 100;
+    state.points.forEach(p=>{ maxV = Math.max(maxV, shownPctOf(p)); });
+    const top = Math.max(maxV*1.1, 120);
+    const step = niceStep(top) === 5 ? 10 : (top/niceStep(top) > 6 ? niceStep(top*1.5) : niceStep(top));
+    const yMin = 0;
+    const yMax = Math.ceil(top / step) * step;
     return { yMin, yMax, step };
   }
 
@@ -2042,5 +2038,52 @@
 <!-- lab-foot:start -->
 <div class="lab-nav lab-nav--foot"><a href="../index.html">Laboratorio de Neurofisiología · USACH</a></div>
 <!-- lab-foot:end -->
+<!-- slider number boxes: type a value instead of (or as well as) dragging -->
+<style>
+  .slider-row .num-in{
+    width:68px; flex:none; padding:4px 6px; border-radius:4px; border:1px solid var(--panel-border, #2a2f34);
+    background:#121517; color:var(--amber, #f0a860); font-family:var(--mono, monospace); font-size:.8rem; text-align:right;
+  }
+  .slider-row .num-in:focus{ outline:2px solid var(--amber, #f0a860); outline-offset:1px; }
+  .slider-row .num-unit{ font-family:var(--mono, monospace); font-size:.78rem; color:var(--text-dim, #9aa0a6); min-width:22px; flex:none; }
+  .slider-row .slider-val.hidden-val{ display:none; }
+</style>
+<script>
+(function(){
+  "use strict";
+  document.querySelectorAll('.slider-row input[type="range"]').forEach(range=>{
+    const valSpan = range.parentElement.querySelector('.slider-val');
+    range.step = '1';   // all sliders here are integer-valued; lets typed values land exactly
+    const num = document.createElement('input');
+    num.type = 'number'; num.className = 'num-in';
+    num.min = range.min; num.max = range.max; num.step = '1'; num.value = range.value;
+    num.setAttribute('aria-label', (document.querySelector('label[for="'+range.id+'"]')||{}).textContent || range.id);
+    const unit = document.createElement('span'); unit.className = 'num-unit';
+    if(valSpan){
+      unit.textContent = valSpan.textContent.replace(/^[\s\u2212\-+\d.,]+/, '').trim();
+      valSpan.classList.add('hidden-val');
+      valSpan.after(num, unit);
+      // the page updates the (hidden) label whenever the value changes, including on Reset
+      new MutationObserver(()=>{ if(document.activeElement !== num) num.value = range.value; })
+        .observe(valSpan, { childList:true, characterData:true, subtree:true });
+    } else {
+      range.after(num, unit);
+    }
+    range.addEventListener('input', ()=>{ num.value = range.value; });
+    function commit(){
+      let v = parseFloat(String(num.value).replace(',', '.'));
+      if(!isFinite(v)){ num.value = range.value; return; }
+      v = Math.round(Math.min(+range.max, Math.max(+range.min, v)));
+      range.value = String(v);
+      num.value = range.value;
+      range.dispatchEvent(new Event('input', { bubbles:true }));
+      range.dispatchEvent(new Event('change', { bubbles:true }));
+    }
+    num.addEventListener('change', commit);
+    num.addEventListener('keydown', e=>{ if(e.key === 'Enter'){ commit(); num.blur(); } });
+  });
+})();
+</script>
+
 </body>
 </html>

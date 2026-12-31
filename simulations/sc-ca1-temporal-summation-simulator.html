@@ -121,6 +121,19 @@
   .stat .v{ font-family:var(--mono); font-size:1.05rem; color:var(--text); margin-top:3px; }
   .stat .v.good{ color:var(--green); }
   .stat .v.warn{ color:var(--amber); }
+  /* picked points (right-click on the scope) */
+  #scope{ cursor:crosshair; }
+  .picked-head{ display:flex; align-items:flex-start; justify-content:space-between; gap:12px; margin-bottom:10px; flex-wrap:wrap; }
+  .picked-head h2{ margin-bottom:4px; }
+  .picked-head p{ margin:0; font-size:.72rem; color:var(--text-dim); line-height:1.4; max-width:640px; }
+  .picked-actions{ display:flex; gap:8px; flex:none; }
+  .picked-actions .btn{ width:auto; padding:7px 14px; }
+  .table-wrap{ max-height:240px; overflow:auto; border:1px solid var(--panel-border); border-radius:4px; }
+  .data-table{ width:100%; border-collapse:collapse; font-family:var(--mono); font-size:.74rem; }
+  .data-table th{ position:sticky; top:0; background:#121517; color:var(--text-dim); font-weight:500; text-align:right; padding:6px 10px; border-bottom:1px solid var(--panel-border); }
+  .data-table td{ text-align:right; padding:4px 10px; border-bottom:1px solid #22272b; color:var(--text); }
+  .data-table td:first-child, .data-table th:first-child{ text-align:center; color:var(--text-dim); }
+  .data-table td.empty{ text-align:center; color:var(--text-dim); padding:10px; }
   .msg{
     font-size:.78rem; line-height:1.5; color:var(--text-dim); margin-top:12px; padding-top:12px;
     border-top:1px dashed var(--panel-border);
@@ -301,6 +314,25 @@
         </div>
         <div class="msg" id="statusMsg">Adjust the controls, then click <b>Run Sweep</b> to trigger the oscilloscope.</div>
       </div>
+
+      <div class="panel">
+        <div class="picked-head">
+          <div>
+            <h2>Picked points</h2>
+            <p>Hover over the oscilloscope to read the postsynaptic trace; right-click to record the time and value under the cursor. Left-click on the scope undoes the last point. Each row also stores the sweep settings.</p>
+          </div>
+          <div class="picked-actions">
+            <button class="btn primary" id="btnCopyPicked">Copy table</button>
+            <button class="btn" id="btnClearPicked">Clear</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" id="pickedTable">
+            <thead><tr><th>#</th><th>sweep</th><th>pulses</th><th>f (Hz)</th><th>τ (ms)</th><th>readout</th><th>t (ms)</th><th>V (mV)</th></tr></thead>
+            <tbody id="pickedBody"><tr><td class="empty" colspan="8">No points yet — run a sweep, then right-click the trace.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -327,6 +359,8 @@
   const SPIKE_PEAK_ABOVE_REST = 105; // mV
   const AHP_AMP_MV = 14;
   const AHP_TAU_MS = 18;
+  const ABS_REFRACTORY_MS = 2.0;   // after the spike ends, no new spike for this long
+  const MAX_POST_SPIKES = 40;
   const FEPSP_SCALE = 0.16;      // scales+inverts the intracellular summed signal for fEPSP display
   const POST_DELAY_MS = 1.0;     // AP -> postsynaptic response onset (Sabatini & Regehr, 1996)
   // Uniform sample step. 0.1 ms keeps the 1.4 ms presynaptic AP and 1.6 ms
@@ -381,7 +415,7 @@
   // measurable cost (and the grid colour was used untrimmed).
   const COL = {
     amber: getVar('--amber'), cyan: getVar('--cyan'), green: getVar('--green'),
-    red: getVar('--red'), grid: getVar('--scope-grid'), dim: '#9aa0a6'
+    red: getVar('--red'), grid: getVar('--scope-grid'), dim: '#9aa0a6', text: '#e8e6e1'
   };
   const THRESH_HELP_EPSP = 'If summed depolarization reaches −55 mV, a somatic action potential is triggered. Only shown in EPSP mode — field potentials here don\u2019t spike.';
   const THRESH_HELP_FEPSP = 'fEPSP mode shows the same underlying summed response as a rescaled, inverted field potential — no spike is drawn here.';
@@ -508,38 +542,48 @@
     }
 
     const readout = state.readout, threshOn = state.threshOn;
-    let tSpike = null;
+    // Repetitive firing. Each spike adds an afterhyperpolarization (AHP) that
+    // ramps in during the spike and then decays (τ = AHP_TAU_MS). The cell can
+    // fire again once (i) the absolute refractory period is over and (ii) the
+    // summed EPSPs minus all AHPs reach threshold again — so a train that keeps
+    // the membrane depolarized fires repeatedly, at a rate set by the AHP.
+    const ahpOf = (xs) => xs < 0 ? 0
+      : (xs <= SPIKE_WIDTH_MS ? AHP_AMP_MV*(xs/SPIKE_WIDTH_MS)
+                              : AHP_AMP_MV*Math.exp(-(xs - SPIKE_WIDTH_MS)/AHP_TAU_MS));
+    const tSpikes = [];
+    const ahp = new Float64Array(n);
     if(threshOn && readout === 'epsp'){
-      for(let k=1;k<n;k++){
-        if(vsubArr[k] >= THRESHOLD_MV){
-          // interpolate the crossing between samples
-          tSpike = times[k-1] + (THRESHOLD_MV - vsubArr[k-1])/(vsubArr[k]-vsubArr[k-1]) * DT;
-          break;
+      let tRefEnd = -Infinity;
+      for(let k=1;k<n && tSpikes.length < MAX_POST_SPIKES;k++){
+        if(times[k] < tRefEnd) continue;
+        const vPrev = vsubArr[k-1] - ahp[k-1], vNow = vsubArr[k] - ahp[k];
+        if(vNow >= THRESHOLD_MV){
+          // interpolate the crossing (or fire at refractory end if already above)
+          const ts = (vPrev < THRESHOLD_MV && times[k-1] >= tRefEnd)
+            ? times[k-1] + (THRESHOLD_MV - vPrev)/(vNow - vPrev) * DT
+            : times[k];
+          tSpikes.push(ts);
+          const tLast = ts + SPIKE_WIDTH_MS + 10*AHP_TAU_MS;
+          for(let j=k; j<n && times[j] <= tLast; j++) ahp[j] += ahpOf(times[j] - ts);
+          tRefEnd = ts + SPIKE_WIDTH_MS + ABS_REFRACTORY_MS;
         }
       }
     }
+    const tSpike = tSpikes.length ? tSpikes[0] : null;
 
-    // Membrane potential with the spike. The old version drew the spike as
-    // V_REST + 105·sin(), which dropped from threshold (−55) to −70 mV at
-    // spike onset and then jumped 14 mV into the AHP at spike end. Here the
-    // spike rides on a baseline that starts at the actual Vm and slides into
-    // the AHP, so the waveform is continuous at both ends.
-    const vVals = Float64Array.from(vsubArr);
-    if(tSpike !== null){
-      const vPeak = V_REST + SPIKE_PEAK_ABOVE_REST;
-      const k0 = Math.ceil((tSpike - tStart)/DT);
-      const tLast = tSpike + SPIKE_WIDTH_MS + 10*AHP_TAU_MS;
-      for(let k=k0;k<n && times[k] <= tLast;k++){
-        const xs = times[k] - tSpike;
-        if(xs <= SPIKE_WIDTH_MS){
-          const u = xs/SPIKE_WIDTH_MS;
-          const base = vsubArr[k] - AHP_AMP_MV*u;
-          vVals[k] = base + (vPeak - base)*Math.sin(Math.PI*u);
-        } else {
-          vVals[k] = vsubArr[k] - AHP_AMP_MV*Math.exp(-(xs - SPIKE_WIDTH_MS)/AHP_TAU_MS);
-        }
+    // Membrane potential: subthreshold sum minus the AHPs, with each spike
+    // drawn on top of the actual Vm so the waveform stays continuous.
+    const vVals = new Float64Array(n);
+    for(let k=0;k<n;k++) vVals[k] = vsubArr[k] - ahp[k];
+    const vPeak = V_REST + SPIKE_PEAK_ABOVE_REST;
+    tSpikes.forEach(ts=>{
+      const k0 = Math.ceil((ts - tStart)/DT);
+      for(let k=k0;k<n && times[k] <= ts + SPIKE_WIDTH_MS;k++){
+        const u = (times[k] - ts)/SPIKE_WIDTH_MS;
+        const base = vVals[k];
+        vVals[k] = base + (vPeak - base)*Math.sin(Math.PI*u);
       }
-    }
+    });
 
     const fepspVals = new Float64Array(n);
     for(let k=0;k<n;k++) fepspVals[k] = -(vsubArr[k]-V_REST) * FEPSP_SCALE;
@@ -561,7 +605,7 @@
     return {
       times, n, dt: DT, apVals, caVals, vVals, fepspVals, vsubArr, postVals,
       spikes, amps, residuals, mults, poolBefore, poolAfter,
-      tSpike, tStart, tEnd, ISI, tau: state.tau, tauRec: state.tauRec,
+      tSpike, tSpikes, tStart, tEnd, ISI, tau: state.tau, tauRec: state.tauRec,
       readout, threshOn, ranges, vsubPeak: vsubMax - V_REST, caMax, fepspPeakAbs: Math.abs(fMin),
       _env: null, glut: null
     };
@@ -722,18 +766,136 @@
     band(0, 'PRESYNAPTIC AP', COL.amber, 'ap', model.ranges.ap, [{ v: V_REST, color:'#6b7078', dash:[2,2] }], 'mV');
     band(1, 'PRESYNAPTIC [Ca²⁺]', COL.cyan, 'ca', model.ranges.ca, [{ v:0, color:'#6b7078', dash:[2,2] }], 'a.u.');
     const pb = band(2, isEPSP ? 'POSTSYNAPTIC EPSP' : 'POSTSYNAPTIC fEPSP', COL.green, 'post', model.ranges.post, postRef, 'mV');
+    scopeGeom = { padL, padR, padT, padB, w, h, tMin, span, plotW, post: pb, model, revealT: revealT_, showTraces };
 
     // overdraw the fired spike + AHP in red, using the same scale as band 2
-    if(showTraces && isEPSP && model.tSpike !== null && model.tSpike <= revealT_){
-      const c0 = clamp(Math.floor((model.tSpike - tMin)/span*nCols), 0, nCols);
-      const c1 = clamp(Math.ceil((model.tSpike + SPIKE_WIDTH_MS + 2*AHP_TAU_MS - tMin)/span*nCols) + 1, 0, cReveal);
-      ctx.strokeStyle = COL.red; ctx.lineWidth = 1.8; ctx.beginPath();
-      if(traceEnv(ctx, env.post, c0, c1, padL, colW, pb.yOf, pb.top, pb.bot)) ctx.stroke();
+    if(showTraces && isEPSP){
+      model.tSpikes.forEach(ts=>{
+        if(ts > revealT_) return;
+        const c0 = clamp(Math.floor((ts - tMin)/span*nCols), 0, nCols);
+        const c1 = clamp(Math.ceil((ts + SPIKE_WIDTH_MS + 1 - tMin)/span*nCols) + 1, 0, cReveal);
+        ctx.strokeStyle = COL.red; ctx.lineWidth = 1.8; ctx.beginPath();
+        if(traceEnv(ctx, env.post, c0, c1, padL, colW, pb.yOf, pb.top, pb.bot)) ctx.stroke();
+      });
+    }
+
+    // picked points belonging to the sweep on screen
+    if(showTraces){
+      pickedPoints.forEach((p, i)=>{
+        if(p.sweep !== model.sweepId || p.t > revealT_) return;
+        const x = xOf(p.t), y = clamp(pb.yOf(p.v), pb.top, pb.bot);
+        ctx.fillStyle = '#ffffff'; ctx.strokeStyle = COL.green; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(x, y, 3.5, 0, 2*Math.PI); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = COL.text; ctx.font = '9px monospace'; ctx.textAlign = 'left';
+        ctx.fillText(String(i+1), x+5, y-5);
+      });
+    }
+
+    // hover crosshair + readout on the postsynaptic band
+    if(showTraces && hoverT !== null && hoverT >= tMin && hoverT <= revealT_){
+      const v = postValueAt(model, hoverT);
+      const x = xOf(hoverT), y = clamp(pb.yOf(v), pb.top, pb.bot);
+      ctx.strokeStyle = 'rgba(232,230,225,0.35)'; ctx.lineWidth = 1; ctx.setLineDash([3,3]);
+      ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, h-padB); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = COL.green;
+      ctx.beginPath(); ctx.arc(x, y, 3, 0, 2*Math.PI); ctx.fill();
+      const txt = 't = ' + hoverT.toFixed(1) + ' ms   ' + (isEPSP ? 'Vm' : 'fEPSP') + ' = ' + v.toFixed(2) + ' mV';
+      ctx.font = '10px monospace';
+      const tw = ctx.measureText(txt).width + 10;
+      const bx = clamp(x + 8, padL, w - padR - tw), by = pb.top + 16;
+      ctx.fillStyle = 'rgba(18,21,23,0.9)'; ctx.fillRect(bx, by, tw, 16);
+      ctx.fillStyle = COL.text; ctx.textAlign = 'left'; ctx.fillText(txt, bx + 5, by + 12);
     }
 
     const legend = isEPSP ? 'EPSP' : 'fEPSP';
     if(el.legendPost.textContent !== legend) el.legendPost.textContent = legend;
   }
+
+  // ---------- picked points (right-click on the scope) ----------
+  let scopeGeom = null, hoverT = null, pickedPoints = [], sweepCounter = 0;
+
+  function postValueAt(m, t){
+    const k = clamp(Math.round((t - m.tStart)/m.dt), 0, m.n - 1);
+    return m.postVals[k];
+  }
+  // time under the cursor, or null if outside the plot / not yet revealed
+  function cursorTime(evt){
+    const g = scopeGeom;
+    if(!g || !g.showTraces) return null;
+    const r = el.scope.getBoundingClientRect();
+    const x = evt.clientX - r.left, y = evt.clientY - r.top;
+    if(x < g.padL || x > g.w - g.padR || y < g.padT || y > g.h - g.padB) return null;
+    const t = g.tMin + (x - g.padL)/g.plotW * g.span;
+    return (t <= g.revealT) ? t : null;
+  }
+  function redrawScope(){
+    if(state.sweeping || !lastModel) return;   // the animation redraws every frame anyway
+    drawScope(lastModel, lastRevealT, lastShowTraces);
+  }
+  function renderPickedTable(){
+    const body = document.getElementById('pickedBody');
+    if(!pickedPoints.length){
+      body.innerHTML = '<tr><td class="empty" colspan="8">No points yet — run a sweep, then right-click the trace.</td></tr>';
+      return;
+    }
+    body.innerHTML = pickedPoints.map((p, i)=>
+      '<tr><td>'+(i+1)+'</td><td>'+p.sweep+'</td><td>'+p.nPulses+'</td><td>'+p.freq+'</td><td>'+p.tau+'</td><td>'+p.readout+
+      '</td><td>'+p.t.toFixed(1)+'</td><td>'+p.v.toFixed(2)+'</td></tr>').join('');
+    const wrap = body.closest('.table-wrap'); wrap.scrollTop = wrap.scrollHeight;
+  }
+  function pickedTSV(){
+    const head = ['#','sweep','pulses','f (Hz)','tau (ms)','readout','t (ms)','V (mV)'];
+    return [head.join('\t')].concat(pickedPoints.map((p, i)=>
+      [i+1, p.sweep, p.nPulses, p.freq, p.tau, p.readout, p.t.toFixed(1), p.v.toFixed(2)].join('\t'))).join('\n');
+  }
+  function flashBtn(btn, txt){
+    const orig = btn.textContent; btn.textContent = txt;
+    setTimeout(()=>{ btn.textContent = orig; }, 1500);
+  }
+  function copyPicked(){
+    const btn = document.getElementById('btnCopyPicked');
+    if(!pickedPoints.length){ flashBtn(btn, 'Nothing to copy'); return; }
+    const text = pickedTSV();
+    const fallback = ()=>{
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.left = '-9999px';
+      document.body.appendChild(ta); ta.focus(); ta.select();
+      let ok = false; try { ok = document.execCommand('copy'); } catch(e){ ok = false; }
+      document.body.removeChild(ta);
+      flashBtn(btn, ok ? 'Copied!' : 'Copy failed — select & Ctrl+C');
+    };
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(()=>flashBtn(btn, 'Copied!')).catch(fallback);
+    } else fallback();
+  }
+
+  el.scope.addEventListener('mousemove', evt=>{
+    hoverT = cursorTime(evt);
+    redrawScope();
+  });
+  el.scope.addEventListener('mouseleave', ()=>{ hoverT = null; redrawScope(); });
+  el.scope.addEventListener('contextmenu', evt=>{
+    evt.preventDefault();
+    const t = cursorTime(evt);
+    if(t === null) return;
+    const m = scopeGeom.model;
+    pickedPoints.push({ sweep: m.sweepId, nPulses: m.spikes.length, freq: Math.round(1000/m.ISI),
+                        tau: m.tau, readout: m.readout === 'epsp' ? 'EPSP' : 'fEPSP',
+                        t, v: postValueAt(m, t) });
+    renderPickedTable();
+    redrawScope();
+  });
+  el.scope.addEventListener('click', evt=>{
+    if(evt.button !== 0 || !pickedPoints.length || cursorTime(evt) === null) return;
+    pickedPoints.pop();
+    renderPickedTable();
+    redrawScope();
+  });
+  document.getElementById('btnCopyPicked').addEventListener('click', copyPicked);
+  document.getElementById('btnClearPicked').addEventListener('click', ()=>{
+    pickedPoints = []; renderPickedTable(); redrawScope();
+  });
 
   // ---------- synapse schematic ----------
   // Logical drawing space 320×480, scaled to fit the canvas.
@@ -856,10 +1018,10 @@
         const g = (now - Wi - 20*sp)/(420*sp);
         if(g >= 0 && g <= 1) recAct += (1-g) * Math.min(1, m.amps[i]/(1.5*BASE_EPSP_MV));
       });
-      if(m.tSpike !== null){
-        const a = (now - wallOf(m.tSpike))/(350*sp);
-        if(a >= 0 && a < 1) spikeFlash = 1-a;
-      }
+      m.tSpikes.forEach(ts=>{
+        const a = (now - wallOf(ts))/(350*sp);
+        if(a >= 0 && a < 1) spikeFlash = Math.max(spikeFlash, 1-a);
+      });
     }
     recAct = Math.min(1, recAct);
     const dep = clamp((vsub - V_REST)/(THRESHOLD_MV - V_REST), 0, 1);
@@ -1078,7 +1240,9 @@
       if(model.tSpike !== null){
         const idx = model.spikes.findIndex(s => s > model.tSpike);
         const pulseNum = idx === -1 ? model.spikes.length : idx;
-        el.statSpike.textContent = 'fired (pulse ' + pulseNum + ')';
+        const nSp = model.tSpikes.length;
+        el.statSpike.textContent = nSp > 1 ? (nSp + ' spikes (1st at pulse ' + pulseNum + ')')
+                                           : ('fired (pulse ' + pulseNum + ')');
         el.statSpike.className = 'v warn';
       } else {
         el.statSpike.textContent = 'no';
@@ -1091,7 +1255,12 @@
 
     const lastRatio = model.amps.length > 1 ? model.amps[model.amps.length-1] / model.amps[0] : 1;
     if(model.readout === 'epsp' && model.threshOn && model.tSpike !== null){
-      setMsg('Summation reached threshold at t ≈ '+model.tSpike.toFixed(0)+' ms, firing a postsynaptic spike. Lower the frequency or shorten τ to see summation fail to reach threshold.');
+      const nSp = model.tSpikes.length;
+      if(nSp > 1){
+        setMsg('Summation reached threshold at t ≈ '+model.tSpike.toFixed(0)+' ms and the cell fired '+nSp+' spikes: after each spike and its afterhyperpolarization, the EPSPs that keep arriving bring the membrane back to threshold.');
+      } else {
+        setMsg('Summation reached threshold at t ≈ '+model.tSpike.toFixed(0)+' ms, firing a postsynaptic spike. Lower the frequency or shorten τ to see summation fail to reach threshold.');
+      }
     } else if(model.amps.length > 1 && lastRatio > 1.05){
       setMsg('Successive EPSPs are growing — residual Ca²⁺ facilitation is outpacing vesicle depletion.');
     } else if(model.amps.length > 1 && lastRatio < 0.95){
@@ -1135,6 +1304,7 @@
     state.sweeping = true;
     el.btnSweep.disabled = true;
     const model = computeModel();
+    model.sweepId = ++sweepCounter;
     model.glut = buildGlut(model);
     // Global playback slow-down (×2) applied on top of the selected speed,
     // so the colour changes in the synapse schematic are easier to follow.
@@ -1268,5 +1438,52 @@
 <!-- lab-foot:start -->
 <div class="lab-nav lab-nav--foot"><a href="../index.html">Laboratorio de Neurofisiología · USACH</a></div>
 <!-- lab-foot:end -->
+<!-- slider number boxes: type a value instead of (or as well as) dragging -->
+<style>
+  .slider-row .num-in{
+    width:68px; flex:none; padding:4px 6px; border-radius:4px; border:1px solid var(--panel-border, #2a2f34);
+    background:#121517; color:var(--amber, #f0a860); font-family:var(--mono, monospace); font-size:.8rem; text-align:right;
+  }
+  .slider-row .num-in:focus{ outline:2px solid var(--amber, #f0a860); outline-offset:1px; }
+  .slider-row .num-unit{ font-family:var(--mono, monospace); font-size:.78rem; color:var(--text-dim, #9aa0a6); min-width:22px; flex:none; }
+  .slider-row .slider-val.hidden-val{ display:none; }
+</style>
+<script>
+(function(){
+  "use strict";
+  document.querySelectorAll('.slider-row input[type="range"]').forEach(range=>{
+    const valSpan = range.parentElement.querySelector('.slider-val');
+    range.step = '1';   // all sliders here are integer-valued; lets typed values land exactly
+    const num = document.createElement('input');
+    num.type = 'number'; num.className = 'num-in';
+    num.min = range.min; num.max = range.max; num.step = '1'; num.value = range.value;
+    num.setAttribute('aria-label', (document.querySelector('label[for="'+range.id+'"]')||{}).textContent || range.id);
+    const unit = document.createElement('span'); unit.className = 'num-unit';
+    if(valSpan){
+      unit.textContent = valSpan.textContent.replace(/^[\s\u2212\-+\d.,]+/, '').trim();
+      valSpan.classList.add('hidden-val');
+      valSpan.after(num, unit);
+      // the page updates the (hidden) label whenever the value changes, including on Reset
+      new MutationObserver(()=>{ if(document.activeElement !== num) num.value = range.value; })
+        .observe(valSpan, { childList:true, characterData:true, subtree:true });
+    } else {
+      range.after(num, unit);
+    }
+    range.addEventListener('input', ()=>{ num.value = range.value; });
+    function commit(){
+      let v = parseFloat(String(num.value).replace(',', '.'));
+      if(!isFinite(v)){ num.value = range.value; return; }
+      v = Math.round(Math.min(+range.max, Math.max(+range.min, v)));
+      range.value = String(v);
+      num.value = range.value;
+      range.dispatchEvent(new Event('input', { bubbles:true }));
+      range.dispatchEvent(new Event('change', { bubbles:true }));
+    }
+    num.addEventListener('change', commit);
+    num.addEventListener('keydown', e=>{ if(e.key === 'Enter'){ commit(); num.blur(); } });
+  });
+})();
+</script>
+
 </body>
 </html>
