@@ -245,10 +245,10 @@
         <div class="field">
           <label for="depolSlider">Postsynaptic membrane potential during induction</label>
           <div class="slider-row">
-            <input type="range" id="depolSlider" min="-80" max="0" value="-20" step="1">
+            <input type="range" id="depolSlider" min="-80" max="40" value="-20" step="1">
             <span class="slider-val" id="depolVal">−20 mV</span>
           </div>
-          <div class="slider-scale"><span>−80 mV</span><span>−70 (rest)</span><span>0 mV</span></div>
+          <div class="slider-scale"><span>−80 mV</span><span>−20</span><span>+40 mV</span></div>
           <div class="help" id="depolHelp"></div>
         </div>
 
@@ -362,7 +362,7 @@
   </div>
 
   <footer>
-    Teaching model, not a quantitative fit to published data. Mg²⁺-block relief follows the Jahr &amp; Stevens (1990) voltage dependence; the sign and size of the lasting change follow a BCM-style rule on an accumulated NMDAR Ca²⁺ signal (gated by presynaptic drive, postsynaptic depolarization, and NMDAR availability): below θ<sub>d</sub> nothing, between θ<sub>d</sub> and θ<sub>p</sub> LTD (calcineurin/PP1, AMPAR endocytosis), above θ<sub>p</sub> LTP (CaMKII, AMPAR insertion). The LTP and LTD tabs share this rule, so an LTP protocol at a weakly depolarized potential can produce LTD, and vice versa. The synapse cartoon is schematic: AMPAR number follows the persistent (postsynaptic) component of the response, extra glutamate release represents post-tetanic potentiation, and the spine head enlarges with potentiation.
+    Teaching model, not a quantitative fit to published data. Mg²⁺-block relief follows the Jahr &amp; Stevens (1990) voltage dependence; the sign and size of the lasting change follow a BCM-style rule on an accumulated NMDAR Ca²⁺ signal (gated by presynaptic drive, postsynaptic depolarization, and NMDAR availability): below θ<sub>d</sub> nothing, between θ<sub>d</sub> and θ<sub>p</sub> LTD (calcineurin/PP1, AMPAR endocytosis), above θ<sub>p</sub> LTP (CaMKII, AMPAR insertion). With AMPA/kainate receptors blocked (CNQX), the EPSC readout shows the NMDAR current g·B(V)·(V − E<sub>NMDA</sub>), with E<sub>NMDA</sub> ≈ 0 mV, so it vanishes at 0 mV and is outward at positive potentials; above 0 mV the Ca²⁺ signal is also scaled by the Ca²⁺ driving force (E<sub>Ca</sub> ≈ +130 mV). The LTP and LTD tabs share this rule, so an LTP protocol at a weakly depolarized potential can produce LTD, and vice versa. The synapse cartoon is schematic: AMPAR number follows the persistent (postsynaptic) component of the response, extra glutamate release represents post-tetanic potentiation, and the spine head enlarges with potentiation.
   </footer>
 </div>
 
@@ -444,7 +444,7 @@
         ['pairing','Low-frequency pairing (1 Hz)']
       ],
       vm: -20,
-      depolHelp: 'Normally EPSP summation depolarizes CA1 pyramidal cells during a tetanus. Here you set it directly, decoupled from the presynaptic pattern above, so you can probe NMDAR coincidence detection on its own. Try −60 mV: the same tetanus now gives only a moderate Ca²⁺ signal.',
+      depolHelp: 'Normally EPSP summation depolarizes CA1 pyramidal cells during a tetanus. Here you set it directly, decoupled from the presynaptic pattern above, so you can probe NMDAR coincidence detection on its own. Try −60 mV: the same tetanus now gives only a moderate Ca²⁺ signal. The range goes to +40 mV so that, with CNQX and the EPSC readout, you can see the NMDAR current reverse.',
       runHelp: 'Each run records a 10-min baseline, delivers the induction protocol at t = 0, then follows the response for 60 min.',
       idleMsg: 'Choose an induction protocol and membrane potential, then click <b>Run LTP</b>.'
     },
@@ -494,14 +494,25 @@
 
   // fEPSP slope / EPSC amplitude are themselves AMPAR-mediated fast currents,
   // so CNQX collapses what's visible — except that in EPSC mode, blocking AMPA
-  // unmasks whatever NMDAR current is actually available at the moment: it
-  // must scale with the same Mg2+-unblock (holding potential) and APV state
-  // the coincidence-detection gauges already show, not sit at a fixed value.
+  // unmasks whatever NMDAR current is actually available at the moment. That
+  // current is I = g·B(V)·(V − E_NMDA): it scales with the same Mg2+-unblock
+  // B(V) and APV state the coincidence-detection gauges show, AND with the
+  // driving force. E_NMDA ≈ 0 mV, so the current is ~0 at 0 mV and outward
+  // (returned as a negative factor) at positive potentials. The factor is
+  // relative to the baseline AMPA EPSC recorded at −70 mV.
+  const E_NMDA = 0;      // mV, NMDAR reversal potential (mixed cation channel)
+  const E_CA = 130;      // mV, approximate Ca2+ reversal potential
   function cnqxFactor(){
     if(!state.cnqx) return 1;
     if(state.readout === 'fepsp') return 0.04; // field recordings rarely resolve an NMDA component at all
     const unblock = mgUnblockFraction(state.vm) * (state.apv ? 0.04 : 1);
-    return Math.max(0.02, 0.55 * unblock); // 0.55 ~ representative peak NMDA/AMPA baseline amplitude ratio
+    const drivingForce = (state.vm - E_NMDA) / (-70 - E_NMDA); // 1 at −70 mV, 0 at E_NMDA, <0 above it
+    return 0.55 * unblock * drivingForce; // 0.55 ~ representative NMDA/AMPA conductance ratio
+  }
+  // Pixels available for a deflection from the baseline, in the direction the
+  // current goes (down = inward, up = outward).
+  function availPx(h, padTop, padB, baseY){
+    return cnqxFactor() < 0 ? baseY - padTop : (h - padB) - baseY;
   }
   function displayPct(rawPct){
     return rawPct * cnqxFactor();
@@ -552,11 +563,12 @@
   // change in the sample trace (a 0.75x response looks 0.75x tall in both
   // panels). The top auto-fits so peaks are never clipped, however large LTP gets.
   function computeYRange(){
-    let maxV = 100;
-    state.points.forEach(p=>{ maxV = Math.max(maxV, shownPctOf(p)); });
+    let maxV = 100, minV = 0;
+    state.points.forEach(p=>{ maxV = Math.max(maxV, shownPctOf(p)); minV = Math.min(minV, shownPctOf(p)); });
     const top = Math.max(maxV*1.1, 120);
     const step = niceStep(top) === 5 ? 10 : (top/niceStep(top) > 6 ? niceStep(top*1.5) : niceStep(top));
-    const yMin = 0;
+    // starts at 0 unless an outward NMDAR current (CNQX, EPSC, Vm > 0) was recorded
+    const yMin = minV < 0 ? -Math.ceil((-minV*1.1)/step)*step : 0;
     const yMax = Math.ceil(top / step) * step;
     return { yMin, yMax, step };
   }
@@ -825,7 +837,9 @@
     // Baseline sits near the top: every deflection we draw goes downward, so
     // this leaves the room below it to grow into instead of centering it and
     // wasting the unused top half.
-    const baseY = padTop + (h-padTop-padB)*0.18;
+    // (outward currents — NMDAR current above its reversal potential — go up,
+    // so then the baseline moves near the bottom instead)
+    const baseY = padTop + (h-padTop-padB)*(cnqxFactor() < 0 ? 0.82 : 0.18);
 
     if(state.phase === 'stimulating' && state.stimPlan){
       renderStimFrame(ctx, w, h, padL, padR, padB, padTop, baseY, state.stimPlan, state.stimTrainIdx, state.stimLocalElapsed);
@@ -861,10 +875,10 @@
     // Auto-range the vertical gain so whichever trace is larger always fits
     // the canvas — like an oscilloscope's auto volts/div — rather than
     // letting a big peak run off the bottom of the screen.
-    const availableDownPx = (h-padB) - baseY;
+    const availableDownPx = availPx(h, padTop, padB, baseY);
     const neededPx = Math.max(
       showBaselineRef ? baselineShapeMax * ampFrac * h * refScale : 0,
-      currentShapeMax * ampFrac * h * Math.max(scale, 0.001)
+      currentShapeMax * ampFrac * h * Math.max(Math.abs(scale), 0.001)
     );
     const gain = neededPx > availableDownPx*0.94 ? (availableDownPx*0.94)/neededPx : 1;
 
@@ -887,7 +901,9 @@
     ctx.fillText(gain < 0.98 ? 'gain ×'+gain.toFixed(2)+' (auto-ranged)' : '', w-8, padTop+9);
 
     if(isolatingNmda){
-      el.traceUnitLabel.textContent = 'isolated slow NMDAR current';
+      const f = cnqxFactor();
+      el.traceUnitLabel.textContent = 'isolated slow NMDAR current' +
+        (Math.abs(f) < 0.005 ? ' — ≈ 0 at its reversal potential' : (f < 0 ? ' — outward' : ' — inward'));
     } else if(state.cnqx){
       el.traceUnitLabel.textContent = 'AMPA blocked — no resolvable fEPSP';
     } else {
@@ -949,7 +965,7 @@
       ctx.textAlign = m===15 ? 'right' : 'center';
       ctx.fillText(m===15 ? '15 min' : String(m), m===15 ? x+2 : x, h-padB+14);
     }
-    const availableDownPx = (h-padB) - baseY;
+    const availableDownPx = availPx(h, padTop, padB, baseY);
     const amp0 = availableDownPx*0.8 * cnqxFactor();
     ctx.strokeStyle = '#52e07a'; ctx.lineWidth = 1;
     ctx.beginPath();
@@ -997,8 +1013,8 @@
       const ampaFactor = cnqxFactor();
       const satMax = 2.4; // summation ceiling, in units of one isolated pulse's peak
 
-      const availableDownPx = (h-padB) - baseY;
-      const neededPx = shapeMax * ampFrac * h * satMax * ampaFactor;
+      const availableDownPx = availPx(h, padTop, padB, baseY);
+      const neededPx = shapeMax * ampFrac * h * satMax * Math.abs(ampaFactor);
       const gain = neededPx > availableDownPx*0.94 ? (availableDownPx*0.94)/neededPx : 1;
       const ampPx = h * ampFrac * ampaFactor * gain;
 
@@ -1080,7 +1096,9 @@
   function currentAbsValue(pct){
     const base = BASELINE_ABS[state.readout];
     const v = base * (pct/100);
-    return state.readout === 'fepsp' ? v.toFixed(2)+' mV/ms' : '−'+v.toFixed(0)+' pA';
+    if(state.readout === 'fepsp') return v.toFixed(2)+' mV/ms';
+    if(Math.abs(v) < 0.5) return '0 pA';
+    return (v > 0 ? '−' : '+')+Math.abs(v).toFixed(0)+' pA'; // inward EPSCs are negative, outward positive
   }
 
   function updateDataTable(){
@@ -1150,7 +1168,7 @@
   function updateStatusPanel(){
     el.statAPV.textContent = state.apv ? 'yes' : 'no';
     el.statAPV.className = 'v' + (state.apv ? ' bad' : '');
-    el.statVm.textContent = state.vm + ' mV';
+    el.statVm.textContent = (state.vm > 0 ? '+' : '') + state.vm + ' mV';
     const rawPct = state.points.length ? state.points[state.points.length-1].pct : 100;
     const shownPct = displayPct(rawPct);
     el.statPct.textContent = shownPct.toFixed(0)+'% ('+currentAbsValue(shownPct)+')' + (state.cnqx ? ' — CNQX' : '');
@@ -1266,7 +1284,10 @@
     const { drive, efficiency, persistence } = presynapticDrive(state.protocol);
     state.inductionDur = state.protocol === 'lfs' ? 15 : 0;
     const unblock = mgUnblockFraction(state.vm) * (state.apv ? 0.04 : 1);
-    const ca = clamp(drive * unblock * efficiency, 0, 1.4);
+    // Ca2+ entry also needs a driving force: above 0 mV it shrinks as Vm
+    // approaches E_Ca (≈ +130 mV). Below 0 mV this factor is 1 (unchanged).
+    const caDrive = state.vm > 0 ? (E_CA - state.vm) / E_CA : 1;
+    const ca = clamp(drive * unblock * efficiency * caDrive, 0, 1.4);
 
     state.lastCaSignal = clamp(ca, 0, 1);
     state.lastMgUnblock = unblock;
